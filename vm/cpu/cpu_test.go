@@ -3,10 +3,10 @@ package cpu
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
-
-	"flux/vm/memory"
 )
 
 // ---------------------------------------------------------------------------
@@ -73,7 +73,6 @@ func buildCanonicalProgram(t *testing.T) (code []byte, constants []string) {
 // header, an empty constant pool, and a single-byte code section
 // (the OP_NOP padding byte ensures Run() exits cleanly).
 func TestLoadBinary_HappyPath(t *testing.T) {
-	memory.Reset()
 
 	var buf bytes.Buffer
 	buf.WriteString(FlxMagic)
@@ -98,7 +97,6 @@ func TestLoadBinary_HappyPath(t *testing.T) {
 // TestRun_AllocFreeCycle drives the dispatch loop through an
 // ALLOC + FREE sequence without panicking.
 func TestRun_AllocFreeCycle(t *testing.T) {
-	memory.Reset()
 
 	code := []byte{
 		OP_ALLOC, 0x01, 0x00, 0x00, 0x00, 0x20, // ALLOC R1, 32
@@ -114,7 +112,7 @@ func TestRun_AllocFreeCycle(t *testing.T) {
 	if c.Registers[0] == 0 {
 		t.Errorf("R1: got 0, want the Alloc-returned address")
 	}
-	if memory.IsAllocated(c.Registers[0]) {
+	if c.Heap.IsAllocated(c.Registers[0]) {
 		t.Errorf("R1 block at %d should be free after FREE", c.Registers[0])
 	}
 }
@@ -127,7 +125,6 @@ func TestRun_AllocFreeCycle(t *testing.T) {
 // program, then delivers a chat message whose pattern matches the
 // ON_CHAT subscription, and asserts that the body executed.
 func TestDeliverChatMessage_MatchesAndRunsBlock(t *testing.T) {
-	memory.Reset()
 
 	code, constants := buildCanonicalProgram(t)
 	c := New()
@@ -189,7 +186,6 @@ func TestDeliverChatMessage_MatchesAndRunsBlock(t *testing.T) {
 // returned to the heap once the body finishes — R1 still contains
 // the address, but IsAllocated must be false.
 func TestDeliverChatMessage_FreesUsernameHeapBlock(t *testing.T) {
-	memory.Reset()
 
 	code, constants := buildCanonicalProgram(t)
 	c := New()
@@ -206,7 +202,7 @@ func TestDeliverChatMessage_FreesUsernameHeapBlock(t *testing.T) {
 	if r1 == 0 {
 		t.Fatalf("R1 (user_var) wasn't set to a heap address")
 	}
-	if memory.IsAllocated(r1) {
+	if c.Heap.IsAllocated(r1) {
 		t.Errorf("username heap block at R1=%d should be freed after dispatch", r1)
 	}
 }
@@ -215,7 +211,6 @@ func TestDeliverChatMessage_FreesUsernameHeapBlock(t *testing.T) {
 // which no subscription matches pass through silently — no body
 // fired, no logs added, no heap activity.
 func TestDeliverChatMessage_NoMatchDoesNothing(t *testing.T) {
-	memory.Reset()
 
 	code, constants := buildCanonicalProgram(t)
 	c := New()
@@ -241,7 +236,6 @@ func TestDeliverChatMessage_NoMatchDoesNothing(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRun_ALUArithmetic(t *testing.T) {
-	memory.Reset()
 
 	code := []byte{
 		// R1 = 10, R2 = 25; ADD R1, R2 -> R1 = 35
@@ -304,7 +298,6 @@ func TestRun_ALUArithmetic(t *testing.T) {
 }
 
 func TestRun_ALUDivideByZero(t *testing.T) {
-	memory.Reset()
 
 	code := []byte{
 		OP_MOV_REG_INT, 0x01, 0x00, 0x00, 0x00, 0x64, // R1 = 100
@@ -326,7 +319,6 @@ func TestRun_ALUDivideByZero(t *testing.T) {
 }
 
 func TestRun_ALUBitwiseAndShifts(t *testing.T) {
-	memory.Reset()
 
 	code := []byte{
 		// R1 = 0b1100 (12), R2 = 0b1010 (10); AND R1, R2 -> R1 = 0b1000 (8)
@@ -401,7 +393,6 @@ func TestRun_ALUBitwiseAndShifts(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRun_CmpAndFlags(t *testing.T) {
-	memory.Reset()
 
 	c := New()
 	// Test 1: Equal (v1 == v2)
@@ -465,7 +456,6 @@ func TestRun_CmpAndFlags(t *testing.T) {
 }
 
 func TestRun_JmpUnconditional(t *testing.T) {
-	memory.Reset()
 
 	// Offset 0: JMP to offset 11
 	// Offset 5: R1 = 999 (should be skipped!)
@@ -489,7 +479,6 @@ func TestRun_JmpUnconditional(t *testing.T) {
 }
 
 func TestRun_JzAndJnzConditional(t *testing.T) {
-	memory.Reset()
 
 	// Test JZ taken when equal
 	codeJZ := []byte{
@@ -536,7 +525,6 @@ func TestRun_JzAndJnzConditional(t *testing.T) {
 }
 
 func TestRun_CountdownLoop(t *testing.T) {
-	memory.Reset()
 
 	// R1 = 5 (counter)
 	// R2 = 1 (decrement step)
@@ -576,7 +564,6 @@ func TestRun_CountdownLoop(t *testing.T) {
 }
 
 func TestRun_JmpOutOfBounds(t *testing.T) {
-	memory.Reset()
 
 	code := []byte{
 		OP_JMP, 0x00, 0x00, 0xFF, 0xFF, // jump to 65535
@@ -599,7 +586,6 @@ func TestRun_JmpOutOfBounds(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRun_SubroutineCallAndReturn(t *testing.T) {
-	memory.Reset()
 
 	// Layout:
 	// 0..6:   MOV R1, 20 (6 bytes)
@@ -638,7 +624,6 @@ func TestRun_SubroutineCallAndReturn(t *testing.T) {
 }
 
 func TestRun_NestedSubroutines(t *testing.T) {
-	memory.Reset()
 
 	// Main:
 	// 0..6:   MOV R1, 10
@@ -685,7 +670,6 @@ func TestRun_NestedSubroutines(t *testing.T) {
 }
 
 func TestRun_RecursiveSubroutine(t *testing.T) {
-	memory.Reset()
 
 	// Recursive countdown accumulator:
 	// Main:
@@ -755,7 +739,6 @@ func TestRun_RecursiveSubroutine(t *testing.T) {
 }
 
 func TestRun_StackUnderflow(t *testing.T) {
-	memory.Reset()
 
 	code := []byte{
 		OP_RET, // RET with empty stack
@@ -774,7 +757,6 @@ func TestRun_StackUnderflow(t *testing.T) {
 }
 
 func TestRun_StackOverflow(t *testing.T) {
-	memory.Reset()
 
 	// Infinite recursion without base case
 	// 0..5: CALL 0
@@ -793,5 +775,162 @@ func TestRun_StackOverflow(t *testing.T) {
 		t.Errorf("error = %q, want 'overflow'", err.Error())
 	}
 }
+
+func TestLoadBinary_MalformedHeaderBounds(t *testing.T) {
+	cases := []struct {
+		name       string
+		codeOffset uint32
+		codeSize   uint32
+	}{
+		{
+			name:       "codeOffset_before_header_end",
+			codeOffset: 0,
+			codeSize:   0,
+		},
+		{
+			name:       "codeOffset_plus_codeSize_uint32_overflow",
+			codeOffset: 0xFFFFFFFF,
+			codeSize:   2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			buf.WriteString(FlxMagic)
+			buf.WriteByte(FlxVersion)
+			binary.Write(&buf, binary.BigEndian, uint16(0))
+			binary.Write(&buf, binary.BigEndian, tc.codeOffset)
+			binary.Write(&buf, binary.BigEndian, tc.codeSize)
+
+			c := New()
+			if err := c.LoadBinary(buf.Bytes()); err == nil {
+				t.Fatalf("LoadBinary(%s): expected error, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestRun_TruncatedInstructionsReturnError(t *testing.T) {
+	cases := []struct {
+		name string
+		code []byte
+	}{
+		{name: "OP_MOV_REG_REG", code: []byte{OP_MOV_REG_REG, 0x01}},
+		{name: "OP_MOV_REG_INT", code: []byte{OP_MOV_REG_INT, 0x01, 0x00}},
+		{name: "OP_TRIGGER_PIN", code: []byte{OP_TRIGGER_PIN, 0x12}},
+		{name: "OP_SEND_CHAT", code: []byte{OP_SEND_CHAT, 0x80, 0x00}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+					c := New()
+			if err := c.LoadBinary(encodeFLX(t, nil, tc.code)); err != nil {
+				t.Fatalf("LoadBinary: %v", err)
+			}
+			err := c.Run()
+			if err == nil {
+				t.Fatalf("Run(%s): expected truncation error, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), "truncated") {
+				t.Errorf("Run(%s): error = %q, want 'truncated'", tc.name, err.Error())
+			}
+		})
+	}
+}
+
+// TestConcurrentMultiVM_IsolatedHeaps runs multiple independent CPU
+// instances concurrently in the same process, each performing heap
+// allocations, string writes/reads, ON_CHAT username allocations, and
+// frees. Verified with `go test -race ./...`.
+func TestConcurrentMultiVM_IsolatedHeaps(t *testing.T) {
+	const numVMs = 12
+	const chatRounds = 25
+
+	var wg sync.WaitGroup
+	wg.Add(numVMs)
+
+	for vmID := 0; vmID < numVMs; vmID++ {
+		vmID := vmID
+		go func() {
+			defer wg.Done()
+
+			greeting := fmt.Sprintf("hello-from-vm-%d", vmID)
+			trigger := fmt.Sprintf("!ping-%d", vmID)
+			constants := []string{greeting, trigger}
+
+			// Program layout:
+			//   0..6    MOV R1, const[0]           (allocates greeting on VM heap)
+			//   6..11   SEND_CHAT R1               (reads C-string from VM heap)
+			//   11..25  ON_CHAT const[1], R2       (body_offset=25, body_length=5)
+			//   25..30  ; body: SEND_CHAT R2       (reads username from VM heap)
+			//   30..32  FREE R1                    (frees greeting block)
+			code := []byte{
+				OP_MOV_REG_STR, 0x01, 0x00, 0x00, 0x00, 0x00,
+				OP_SEND_CHAT, 0x00, 0x00, 0x00, 0x01,
+				OP_ON_CHAT,
+				0x00, 0x00, 0x00, 0x01, // trigger const idx 1
+				0x02,                   // user_var R2
+				0x00, 0x00, 0x00, 0x19, // body_offset = 25
+				0x00, 0x00, 0x00, 0x05, // body_length = 5
+				OP_SEND_CHAT, 0x00, 0x00, 0x00, 0x02,
+				OP_FREE, 0x01,
+			}
+
+			c := New()
+			if err := c.LoadBinary(encodeFLX(t, constants, code)); err != nil {
+				t.Errorf("vm %d LoadBinary: %v", vmID, err)
+				return
+			}
+			if err := c.Run(); err != nil {
+				t.Errorf("vm %d Run: %v", vmID, err)
+				return
+			}
+
+			wantGreetingLog := fmt.Sprintf("SEND_CHAT %q", greeting)
+			sawGreeting := false
+			for _, line := range c.Logs {
+				if line == wantGreetingLog {
+					sawGreeting = true
+					break
+				}
+			}
+			if !sawGreeting {
+				t.Errorf("vm %d missing greeting log %q in %v", vmID, wantGreetingLog, c.Logs)
+				return
+			}
+			if c.Heap.IsAllocated(c.Registers[0]) {
+				t.Errorf("vm %d R1 block at %d still allocated after FREE", vmID, c.Registers[0])
+				return
+			}
+
+			for round := 0; round < chatRounds; round++ {
+				user := fmt.Sprintf("user-%d-round-%d", vmID, round)
+				logsBefore := len(c.Logs)
+				c.DeliverChatMessage(user, trigger)
+
+				wantUserLog := fmt.Sprintf("SEND_CHAT %q", user)
+				sawUser := false
+				for _, line := range c.Logs[logsBefore:] {
+					if line == wantUserLog {
+						sawUser = true
+						break
+					}
+				}
+				if !sawUser {
+					t.Errorf("vm %d round %d missing username log %q in %v", vmID, round, wantUserLog, c.Logs[logsBefore:])
+					return
+				}
+				if c.Heap.IsAllocated(c.Registers[1]) {
+					t.Errorf("vm %d round %d username block at %d still allocated", vmID, round, c.Registers[1])
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+}
+
 
 

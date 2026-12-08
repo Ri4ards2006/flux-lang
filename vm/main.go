@@ -67,6 +67,10 @@ func main() {
 		c.DeliverChatMessage(username, message)
 		flushLogs(c)
 	}
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "stdin:", err)
+		os.Exit(1)
+	}
 }
 
 // flushLogs prints every accumulated log line and resets the buffer

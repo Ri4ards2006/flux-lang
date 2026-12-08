@@ -85,11 +85,23 @@ type CPU struct {
 	ZeroFlag            bool
 	SignFlag            bool
 	CallStack           []uint32
+	Heap                *memory.Heap
 }
 
-// New returns a CPU ready to LoadBinary.
+// New returns a CPU ready to LoadBinary, with its own isolated Heap.
 func New() *CPU {
-	return &CPU{}
+	return &CPU{
+		Heap: memory.NewHeap(),
+	}
+}
+
+// heap returns c.Heap, lazily initializing an isolated Heap if the CPU
+// was constructed as a zero value.
+func (c *CPU) heap() *memory.Heap {
+	if c.Heap == nil {
+		c.Heap = memory.NewHeap()
+	}
+	return c.Heap
 }
 
 // log appends a formatted line to c.Logs. UI code (e.g. main.go)
@@ -115,7 +127,10 @@ func (c *CPU) LoadBinary(data []byte) error {
 	constCount := binary.BigEndian.Uint16(data[5:7])
 	codeOffset := binary.BigEndian.Uint32(data[7:11])
 	codeSize := binary.BigEndian.Uint32(data[11:15])
-	if codeOffset+codeSize > uint32(len(data)) {
+	if codeOffset < FlxHeaderSize {
+		return fmt.Errorf(".flx code section offset %d precedes header end (%d)", codeOffset, FlxHeaderSize)
+	}
+	if uint64(codeOffset)+uint64(codeSize) > uint64(len(data)) {
 		return errors.New(".flx code section extends past file end")
 	}
 
@@ -140,7 +155,7 @@ func parseConstants(pool []byte, n int) ([]string, error) {
 		}
 		l := binary.BigEndian.Uint32(pool[pos : pos+4])
 		pos += 4
-		if int(l) > len(pool)-pos {
+		if uint64(l) > uint64(len(pool)-pos) {
 			return nil, fmt.Errorf("constant %d: body truncated (need %d, have %d)", i, l, len(pool)-pos)
 		}
 		out[i] = string(pool[pos : pos+int(l)])
@@ -174,19 +189,15 @@ func (c *CPU) dispatchOne() error {
 	case OP_FREE:
 		return c.opFree()
 	case OP_MOV_REG_REG:
-		c.opMovRegReg()
-		return nil
+		return c.opMovRegReg()
 	case OP_MOV_REG_INT:
-		c.opMovRegInt()
-		return nil
+		return c.opMovRegInt()
 	case OP_MOV_REG_STR:
 		return c.opMovRegStr()
 	case OP_TRIGGER_PIN:
-		c.opTriggerPin()
-		return nil
+		return c.opTriggerPin()
 	case OP_SEND_CHAT:
-		c.opSendChat()
-		return nil
+		return c.opSendChat()
 	case OP_ON_CHAT:
 		return c.opOnChat()
 	case OP_ADD:
@@ -243,7 +254,7 @@ func (c *CPU) opAlloc() error {
 	}
 	reg := c.Bytecode[c.PC+1]
 	size := binary.BigEndian.Uint32(c.Bytecode[c.PC+2 : c.PC+6])
-	addr, err := memory.Alloc(size)
+	addr, err := c.heap().Alloc(size)
 	if err != nil {
 		return fmt.Errorf("ALLOC: %w", err)
 	}
@@ -258,25 +269,33 @@ func (c *CPU) opFree() error {
 	}
 	reg := c.Bytecode[c.PC+1]
 	addr := c.Registers[registerCode(reg)]
-	if err := memory.Free(addr); err != nil {
+	if err := c.heap().Free(addr); err != nil {
 		return fmt.Errorf("FREE: %w", err)
 	}
 	c.PC += 2
 	return nil
 }
 
-func (c *CPU) opMovRegReg() {
+func (c *CPU) opMovRegReg() error {
+	if c.PC+3 > uint32(len(c.Bytecode)) {
+		return errors.New("MOV_REG_REG truncated")
+	}
 	dst := c.Bytecode[c.PC+1]
 	src := c.Bytecode[c.PC+2]
 	c.Registers[registerCode(dst)] = c.Registers[registerCode(src)]
 	c.PC += 3
+	return nil
 }
 
-func (c *CPU) opMovRegInt() {
+func (c *CPU) opMovRegInt() error {
+	if c.PC+6 > uint32(len(c.Bytecode)) {
+		return errors.New("MOV_REG_INT truncated")
+	}
 	dst := c.Bytecode[c.PC+1]
 	v := binary.BigEndian.Uint32(c.Bytecode[c.PC+2 : c.PC+6])
 	c.Registers[registerCode(dst)] = v
 	c.PC += 6
+	return nil
 }
 
 // opMovRegStr copies the constant-pool string (plus a trailing NUL
@@ -295,32 +314,38 @@ func (c *CPU) opMovRegStr() error {
 	}
 	s := c.Constants[idx]
 
-	addr, err := memory.Alloc(uint32(len(s) + 1))
+	h := c.heap()
+	addr, err := h.Alloc(uint32(len(s) + 1))
 	if err != nil {
 		return fmt.Errorf("MOV_REG_STR: %w", err)
 	}
-	for i := 0; i < len(s); i++ {
-		memory.RAM[addr+uint32(i)] = s[i]
-	}
-	memory.RAM[addr+uint32(len(s))] = 0
+	copy(h.RAM[addr:], s)
+	h.RAM[addr+uint32(len(s))] = 0
 
 	c.Registers[registerCode(dst)] = addr
 	c.PC += 6
 	return nil
 }
 
-func (c *CPU) opTriggerPin() {
+func (c *CPU) opTriggerPin() error {
+	if c.PC+3 > uint32(len(c.Bytecode)) {
+		return errors.New("TRIGGER_PIN truncated")
+	}
 	pin := c.Bytecode[c.PC+1]
 	state := c.Bytecode[c.PC+2]
 	c.log("TRIGGER_PIN pin=%d state=%d", pin, state)
 	c.PC += 3
+	return nil
 }
 
 // opSendChat honours the high-bit-tagged operand convention: setting
 // bit 31 denotes a constant-pool index, clearing it denotes a
 // register code whose value should be interpreted as a heap address
 // holding a NUL-terminated C-string.
-func (c *CPU) opSendChat() {
+func (c *CPU) opSendChat() error {
+	if c.PC+5 > uint32(len(c.Bytecode)) {
+		return errors.New("SEND_CHAT truncated")
+	}
 	const highBit uint32 = 0x80000000
 	operand := binary.BigEndian.Uint32(c.Bytecode[c.PC+1 : c.PC+5])
 
@@ -332,17 +357,20 @@ func (c *CPU) opSendChat() {
 	} else {
 		reg := byte(operand)
 		addr := c.Registers[registerCode(reg)]
-		if addr >= memory.HeaderSize && addr < memory.RAMSize {
+		h := c.heap()
+		ramSize := uint32(len(h.RAM))
+		if addr >= memory.HeaderSize && addr < ramSize {
 			end := addr
-			for end < memory.RAMSize && memory.RAM[end] != 0 {
+			for end < ramSize && h.RAM[end] != 0 {
 				end++
 			}
-			if end < memory.RAMSize {
-				c.log("SEND_CHAT %q", string(memory.RAM[addr:end]))
+			if end < ramSize {
+				c.log("SEND_CHAT %q", string(h.RAM[addr:end]))
 			}
 		}
 	}
 	c.PC += 5
+	return nil
 }
 
 // opOnChat registers the event and skips the body during top-down
@@ -599,15 +627,14 @@ func (c *CPU) DeliverChatMessage(username, message string) {
 			continue
 		}
 
-		addr, err := memory.Alloc(uint32(len(username) + 1))
+		h := c.heap()
+		addr, err := h.Alloc(uint32(len(username) + 1))
 		if err != nil {
 			c.log("DeliverChatMessage: alloc username: %v", err)
 			continue
 		}
-		for i := 0; i < len(username); i++ {
-			memory.RAM[addr+uint32(i)] = username[i]
-		}
-		memory.RAM[addr+uint32(len(username))] = 0
+		copy(h.RAM[addr:], username)
+		h.RAM[addr+uint32(len(username))] = 0
 
 		c.Registers[sub.UserVarReg-1] = addr
 		c.log(">>> ON_CHAT match pattern=%q username=%q user_var=R%d username_addr=%d",
@@ -630,7 +657,7 @@ func (c *CPU) DeliverChatMessage(username, message string) {
 		}
 		c.log("<<< ON_CHAT block end")
 
-		if err := memory.Free(addr); err != nil {
+		if err := h.Free(addr); err != nil {
 			c.log("DeliverChatMessage: free username: %v", err)
 		}
 

@@ -1,18 +1,20 @@
 // Package memory implements the flux VM's byte-level heap.
 //
-// The heap is a fixed 1MB byte slice plus a tiny manual first-fit
+// Each Heap owns a fixed 1MB byte slice plus a tiny manual first-fit
 // allocator with a 6-byte block header:
 //
 //	[0..4)   block data length (big-endian uint32)
 //	[4]      IsAllocated flag (0 = free, 1 = allocated)
 //	[5]      reserved / padding
 //
-// The first time the package loads, an init() function installs a
-// single free block at address 0 that covers every byte after the
-// header. After that, Alloc walks the chain looking for the first
-// free block big enough, splits off any leftover into a new free
-// block, and returns the address that immediately follows the
+// NewHeap installs a single free block at address 0 that covers every
+// byte after the header. After that, Alloc walks the chain looking for
+// the first free block big enough, splits off any leftover into a new
+// free block, and returns the address that immediately follows the
 // block's header.
+//
+// Package-level functions (Reset, Alloc, Free, IsAllocated) and RAM
+// operate on a default Heap instance for backward compatibility.
 package memory
 
 import (
@@ -26,11 +28,19 @@ const RAMSize = 1024 * 1024
 // HeaderSize is the per-block metadata preamble.
 const HeaderSize = 6
 
-// RAM is the VM's fixed virtual address space.
+// RAM is the default package-level virtual address space, backed by
+// defaultHeap for backward-compatible callers.
 var RAM [RAMSize]byte
 
+// Heap encapsulates an isolated virtual address space for a single VM.
+type Heap struct {
+	RAM []byte
+}
+
+var defaultHeap = &Heap{RAM: RAM[:]}
+
 func init() {
-	Reset()
+	defaultHeap.Reset()
 }
 
 // Errors returned by Alloc / Free.
@@ -39,15 +49,22 @@ var (
 	ErrOOM       = errors.New("memory: out of memory")
 )
 
-// Reset wipes RAM and installs a single free block at offset 0 that
-// covers every byte after the header. Test code calls this between
-// cases; production code does not need to.
-func Reset() {
-	for i := range RAM {
-		RAM[i] = 0
+// NewHeap allocates and initializes a fresh, isolated 1MB Heap.
+func NewHeap() *Heap {
+	h := &Heap{RAM: make([]byte, RAMSize)}
+	h.Reset()
+	return h
+}
+
+// Reset wipes the heap's RAM and installs a single free block at offset 0
+// that covers every byte after the header.
+func (h *Heap) Reset() {
+	if len(h.RAM) < HeaderSize {
+		h.RAM = make([]byte, RAMSize)
 	}
-	binary.BigEndian.PutUint32(RAM[0:4], RAMSize-HeaderSize)
-	RAM[4] = 0 // free
+	clear(h.RAM)
+	binary.BigEndian.PutUint32(h.RAM[0:4], uint32(len(h.RAM))-HeaderSize)
+	h.RAM[4] = 0 // free
 }
 
 // Alloc returns the address of the first byte of a freshly allocated
@@ -58,67 +75,95 @@ func Reset() {
 // Errors:
 //   - ErrZeroAlloc when size == 0
 //   - ErrOOM when no free block is large enough
-func Alloc(size uint32) (uint32, error) {
+func (h *Heap) Alloc(size uint32) (uint32, error) {
 	if size == 0 {
 		return 0, ErrZeroAlloc
 	}
+	if len(h.RAM) < HeaderSize {
+		h.Reset()
+	}
 
+	ramSize := uint32(len(h.RAM))
 	cursor := uint32(0)
-	for cursor+HeaderSize <= RAMSize {
-		blkSize := binary.BigEndian.Uint32(RAM[cursor : cursor+4])
-		blkAlloc := RAM[cursor+4]
+	for cursor+HeaderSize <= ramSize {
+		blkSize := binary.BigEndian.Uint32(h.RAM[cursor : cursor+4])
+		blkAlloc := h.RAM[cursor+4]
 
 		if blkAlloc == 0 && blkSize >= size {
 			addr := cursor + HeaderSize
 
-			// Resize the chosen free block to fit our request and
-			// mark it allocated.
-			binary.BigEndian.PutUint32(RAM[cursor:cursor+4], size)
-			RAM[cursor+4] = 1
-
-			// If there's leftover room for at least one more header
-			// + data area, install a fresh free block immediately
-			// after the just-allocated region.
-			if blkSize > size {
+			// If there's leftover room for at least one more header,
+			// shrink this block to the requested size and install a
+			// fresh free block immediately after it. Otherwise keep
+			// blkSize intact so the block chain stays aligned.
+			if blkSize > size && blkSize-size >= HeaderSize {
 				remainder := blkSize - size
-				if remainder >= HeaderSize {
-					newHdr := addr + size
-					binary.BigEndian.PutUint32(RAM[newHdr:newHdr+4], remainder-HeaderSize)
-					RAM[newHdr+4] = 0 // free
-				}
+				binary.BigEndian.PutUint32(h.RAM[cursor:cursor+4], size)
+				newHdr := addr + size
+				binary.BigEndian.PutUint32(h.RAM[newHdr:newHdr+4], remainder-HeaderSize)
+				h.RAM[newHdr+4] = 0 // free
 			}
+			h.RAM[cursor+4] = 1
 			return addr, nil
 		}
 
 		// Step forward to the next block in the chain.
-		cursor += HeaderSize + blkSize
+		step := uint64(cursor) + uint64(HeaderSize) + uint64(blkSize)
+		if step > uint64(ramSize) {
+			break
+		}
+		cursor = uint32(step)
 	}
 	return 0, ErrOOM
 }
 
 // Free marks the block whose data starts at addr as free. The caller
 // must pass back the same address Alloc returned; passing an address
-// that doesn't lie just past a 6-byte header is a programmer error
-// and exits with ErrInvalidAddress.
+// that doesn't lie just past a 6-byte header returns an invalid address
+// error.
 //
-// ErrDoubleFree is returned if the block has already been freed.
-func Free(addr uint32) error {
-	if addr < HeaderSize || addr >= RAMSize {
+// An error is returned if the block has already been freed.
+func (h *Heap) Free(addr uint32) error {
+	if addr < HeaderSize || addr >= uint32(len(h.RAM)) {
 		return errors.New("memory: invalid address")
 	}
 	hdr := addr - HeaderSize
-	if RAM[hdr+4] == 0 {
+	if h.RAM[hdr+4] == 0 {
 		return errors.New("memory: double free")
 	}
-	RAM[hdr+4] = 0
+	h.RAM[hdr+4] = 0
 	return nil
 }
 
 // IsAllocated reports whether the block at addr is currently marked
 // allocated. Useful from tests and from VM debug paths.
-func IsAllocated(addr uint32) bool {
-	if addr < HeaderSize || addr >= RAMSize {
+func (h *Heap) IsAllocated(addr uint32) bool {
+	if addr < HeaderSize || addr >= uint32(len(h.RAM)) {
 		return false
 	}
-	return RAM[addr-HeaderSize+4] == 1
+	return h.RAM[addr-HeaderSize+4] == 1
+}
+
+// Reset wipes the default package-level RAM and installs a single free
+// block at offset 0. Kept for backward compatibility.
+func Reset() {
+	defaultHeap.Reset()
+}
+
+// Alloc allocates a block from the default package-level heap.
+// Kept for backward compatibility.
+func Alloc(size uint32) (uint32, error) {
+	return defaultHeap.Alloc(size)
+}
+
+// Free frees a block in the default package-level heap.
+// Kept for backward compatibility.
+func Free(addr uint32) error {
+	return defaultHeap.Free(addr)
+}
+
+// IsAllocated reports whether addr is allocated in the default
+// package-level heap. Kept for backward compatibility.
+func IsAllocated(addr uint32) bool {
+	return defaultHeap.IsAllocated(addr)
 }
