@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  go-test:
+    name: Build, Vet & Test (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [compiler, vm]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: true
+          cache-dependency-path: ${{ matrix.module }}/go.mod
+
+      - name: Build
+        working-directory: ${{ matrix.module }}
+        run: go build ./...
+
+      - name: Vet
+        working-directory: ${{ matrix.module }}
+        run: go vet ./...
+
+      - name: Test
+        working-directory: ${{ matrix.module }}
+        run: go test -race -count=1 -v ./...
+
+  e2e-smoke:
+    name: End-to-End Compiler + VM Smoke Test
+    runs-on: ubuntu-latest
+    needs: go-test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Compile and execute sample program
+        run: |
+          set -euo pipefail
+          tmp_flx="$(mktemp --suffix=.flx)"
+          trap 'rm -f "$tmp_flx"' EXIT
+          (cd compiler && printf 'ALLOC R1, 32\nMOV R1, "CI OK"\nSEND_CHAT R1\nFREE R1\n' | go run main.go -o "$tmp_flx" -)
+          out="$(cd vm && go run main.go "$tmp_flx")"
+          echo "$out"
+          echo "$out" | grep -q 'SEND_CHAT "CI OK"'
+
+  docs-check:
+    name: Docs & Link Integrity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify README bilingual switchers and relative links
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          root = "."
+          readme_en = os.path.join(root, "README.md")
+          readme_zh = os.path.join(root, "README.zh-CN.md")
+
+          for path in (readme_en, readme_zh):
+              if not os.path.isfile(path):
+                  sys.exit(f"Missing required doc: {path}")
+
+          en_text = open(readme_en, encoding="utf-8").read()
+          zh_text = open(readme_zh, encoding="utf-8").read()
+
+          if "English | [简体中文](README.zh-CN.md)" not in en_text:
+              sys.exit("README.md missing zh-CN language switcher")
+          if "[English](README.md) | 简体中文" not in zh_text:
+              sys.exit("README.zh-CN.md missing English language switcher")
+
+          link_re = re.compile(r'!?\[[^\]]*\]\(([^)]+)\)|src="([^"]+)"')
+          broken = []
+          for md_path in (readme_en, readme_zh, "ARCHITECTURE.md", "ROADMAP.md"):
+              if not os.path.isfile(md_path):
+                  continue
+              text = open(md_path, encoding="utf-8").read()
+              base_dir = os.path.dirname(os.path.abspath(md_path))
+              for m in link_re.finditer(text):
+                  target = (m.group(1) or m.group(2) or "").strip()
+                  if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  target_path = target.split("#", 1)[0].split("?", 1)[0]
+                  if not target_path:
+                      continue
+                  resolved = os.path.normpath(os.path.join(base_dir, target_path))
+                  if not os.path.exists(resolved):
+                      broken.append((md_path, target))
+
+          if broken:
+              for src, tgt in broken:
+                  print(f"Broken relative link in {src}: {tgt}", file=sys.stderr)
+              sys.exit(1)
+          print("Docs check passed: switchers and all relative links verified.")
+          PY
