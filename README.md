@@ -1,3 +1,5 @@
+English | [简体中文](README.zh-CN.md)
+
 <div align="center">
 
 <img src="./assets/flux_banner.jpeg" alt="flux-lang Banner" width="100%" />
@@ -90,8 +92,8 @@ At its fundamental core, computing is **instruction dispatch and memory bounds**
 | **Parser** | `compiler/parser` | Recursive-descent parser with diagnostic accumulation and block heuristic delimiters | ![Complete](https://img.shields.io/badge/Status-Complete-brightgreen?style=flat-square) |
 | **Codegen** | `compiler/codegen` | Two-pass binary assembler with string constant deduplication and label backpatching | ![Complete](https://img.shields.io/badge/Status-Complete-brightgreen?style=flat-square) |
 | **Virtual CPU** | `vm/cpu` | 16 general-purpose 32-bit registers, condition flags (`ZF`, `SF`), call stack, dispatch loop | ![Complete](https://img.shields.io/badge/Status-Complete-brightgreen?style=flat-square) |
-| **Heap Manager** | `vm/memory` | 1 MB static RAM island with first-fit traversal, 6-byte headers, block splitting & free coalesce | ![Complete](https://img.shields.io/badge/Status-Complete-brightgreen?style=flat-square) |
-| **CLI Toolchain** | `compiler/main.go`<br>`vm/main.go` | CLI utilities (`flux-compiler` and `flux-vm`) supporting standard UNIX pipelines and REPL | ![Complete](https://img.shields.io/badge/Status-Complete-brightgreen?style=flat-square) |
+| **Heap Manager** | `vm/memory` | 1 MB static RAM island with first-fit traversal, 6-byte headers, block splitting & double-free detection | ![Complete](https://img.shields.io/badge/Status-Complete-brightgreen?style=flat-square) |
+| **CLI Toolchain** | `compiler/main.go`<br>`vm/main.go` | CLI utilities (`flux-compiler` and `flux-vm`) supporting standard UNIX pipelines and interactive chat simulator | ![Complete](https://img.shields.io/badge/Status-Complete-brightgreen?style=flat-square) |
 
 ---
 
@@ -105,7 +107,7 @@ The compiled `.flx` executable consists of a fixed 15-byte header followed by th
 +-----------------------+---------------+-----------------------+-----------------------+-----------------------+
 |  Magic "FLUX" (4 B)   | Version (1 B) | ConstantCount (2 B BE)| CodeSectionOff (4 B)  | CodeSectionSize (4 B) |
 +-----------------------+---------------+-----------------------+-----------------------+-----------------------+
-|  Constant Pool: [ Length: Uint16 BE ][ UTF-8 String Data N Bytes ] ...                                       |
+|  Constant Pool: [ Length: Uint32 BE ][ UTF-8 String Data N Bytes ] ...                                       |
 +---------------------------------------------------------------------------------------------------------------+
 |  Code Section: [ Raw Instruction Bytecode Stream ... ]                                                        |
 +---------------------------------------------------------------------------------------------------------------+
@@ -173,13 +175,13 @@ You can pipe flux source code directly into the compiler CLI or compile a file t
 cd compiler
 
 # Compile a program utilizing subroutines, arithmetic, loops, and event hooks
+# (Note: flux-lang source does not currently support inline comments)
 echo '
 ALLOC R1, 32
 MOV R1, "System Booted"
 SEND_CHAT R1
 FREE R1
 
-; Calculate 5! (factorial) using a subroutine
 MOV R1, 5
 CALL factorial
 JMP after_math
@@ -198,7 +200,6 @@ fact_done:
   RET
 
 after_math:
-; Register real-time event hook
 ON_CHAT "!hype", R4
   SEND_CHAT "Hype triggered!"
   TRIGGER_PIN 18, 1
@@ -216,18 +217,19 @@ go run main.go program.flx
 
 ### 3. Interactive Chat Event Simulation
 
-While running `flux-vm`, trigger registered event handlers by feeding standard chat messages:
+While running `flux-vm`, trigger registered event handlers by feeding `<username>: <message>` lines:
 
 ```text
-[flux-vm] Loaded program.flx (Code size: 84 bytes, Constants: 3)
-[flux-vm] Executing bootstrap sequence...
->>> System Booted
-[flux-vm] Factorial result in R1: 120
-[flux-vm] Listening for events. Type '<user>: <message>' or 'exit':
-
+SEND_CHAT "System Booted"
+ON_CHAT subscribed pattern="!hype" user_var=R4 body=[84..92)
+--- interactive chat simulator ---
+format: <username>: <message>
+Ctrl+D, blank line, or 'quit' to exit
 Alice: !hype
->>> Hype triggered!
-[flux-vm] GPIO Pin 18 set to HIGH (1)
+>>> ON_CHAT match pattern="!hype" username="Alice" user_var=R4 username_addr=44
+SEND_CHAT "Hype triggered!"
+TRIGGER_PIN pin=18 state=1
+<<< ON_CHAT block end
 ```
 
 ### 4. Run the Full Test Suite
